@@ -18,3 +18,11 @@ export {
   respond, respondSchema,
   getResponse, getResponseSchema,
 } from './messaging'
+
+export {
+  searchListings, searchListingsSchema,
+  getHex, getHexSchema,
+  createRequest, createRequestSchema,
+  completeRequest, completeRequestSchema,
+  readInbox, readInboxSchema,
+} from './marketplace'

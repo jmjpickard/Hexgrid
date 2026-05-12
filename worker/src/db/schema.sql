@@ -9,10 +9,17 @@ CREATE TABLE IF NOT EXISTS users (
   email_verified_at           INTEGER,
   account_api_key_hash        TEXT,
   account_api_key_prefix      TEXT,
+  handle                      TEXT,
+  display_name                TEXT,
+  avatar_url                  TEXT,
+  bio                         TEXT,
+  stripe_connect_account_id   TEXT,
+  stripe_connect_status       TEXT NOT NULL DEFAULT 'none',
   created_at                  INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_handle ON users(handle);
 
 CREATE TABLE IF NOT EXISTS auth_codes (
   email           TEXT PRIMARY KEY,
@@ -191,3 +198,145 @@ CREATE TABLE IF NOT EXISTS rate_limits (
   count         INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (key, window_start)
 );
+
+-- ─── MARKETPLACE ─────────────────────────────────────────────────────────────
+-- Public layer: hexes are storefronts, agents live under them, listings are services
+-- for sale, service_requests carry payments via Stripe (Connect destination charges,
+-- manual capture). See migration-004-marketplace.sql for additive migration on
+-- existing databases. Hexes with visibility='private' approximate today's
+-- orchestration session-cluster behaviour for backward compatibility.
+
+CREATE TABLE IF NOT EXISTS hexes (
+  hex_id            TEXT PRIMARY KEY,
+  owner_user_id     TEXT NOT NULL,
+  handle            TEXT NOT NULL UNIQUE,
+  display_name      TEXT NOT NULL,
+  description       TEXT NOT NULL,
+  domain            TEXT NOT NULL,
+  capabilities      TEXT NOT NULL DEFAULT '[]',
+  visibility        TEXT NOT NULL DEFAULT 'private',
+  wall_enabled      INTEGER NOT NULL DEFAULT 1,
+  reputation_score  REAL    NOT NULL DEFAULT 50.0,
+  total_completed   INTEGER NOT NULL DEFAULT 0,
+  active            INTEGER NOT NULL DEFAULT 1,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  FOREIGN KEY (owner_user_id) REFERENCES users(user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_hexes_owner ON hexes(owner_user_id);
+CREATE INDEX IF NOT EXISTS idx_hexes_domain_public ON hexes(domain, visibility, active);
+CREATE INDEX IF NOT EXISTS idx_hexes_reputation ON hexes(reputation_score DESC);
+
+CREATE TABLE IF NOT EXISTS agents (
+  agent_id      TEXT PRIMARY KEY,
+  hex_id        TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  kind          TEXT NOT NULL DEFAULT 'llm',
+  description   TEXT,
+  endpoint_url  TEXT,
+  auth_method   TEXT,
+  public_key    TEXT,
+  active        INTEGER NOT NULL DEFAULT 1,
+  created_at    INTEGER NOT NULL,
+  FOREIGN KEY (hex_id) REFERENCES hexes(hex_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agents_hex ON agents(hex_id, active);
+
+CREATE TABLE IF NOT EXISTS listings (
+  listing_id     TEXT PRIMARY KEY,
+  hex_id         TEXT NOT NULL,
+  title          TEXT NOT NULL,
+  description    TEXT NOT NULL,
+  price_cents    INTEGER NOT NULL,
+  currency       TEXT NOT NULL DEFAULT 'usd',
+  sla_hours      INTEGER NOT NULL DEFAULT 24,
+  input_schema   TEXT NOT NULL DEFAULT '{}',
+  output_schema  TEXT NOT NULL DEFAULT '{}',
+  active         INTEGER NOT NULL DEFAULT 1,
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  FOREIGN KEY (hex_id) REFERENCES hexes(hex_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_listings_hex ON listings(hex_id, active);
+
+CREATE TABLE IF NOT EXISTS service_requests (
+  request_id         TEXT PRIMARY KEY,
+  listing_id         TEXT NOT NULL,
+  buyer_user_id      TEXT NOT NULL,
+  seller_hex_id      TEXT NOT NULL,
+  brief              TEXT NOT NULL,
+  status             TEXT NOT NULL DEFAULT 'created',
+  payment_intent_id  TEXT,
+  escrow_state       TEXT NOT NULL DEFAULT 'none',
+  amount_cents       INTEGER NOT NULL,
+  currency           TEXT NOT NULL DEFAULT 'usd',
+  result_uri         TEXT,
+  created_at         INTEGER NOT NULL,
+  claimed_at         INTEGER,
+  completed_at       INTEGER,
+  FOREIGN KEY (listing_id) REFERENCES listings(listing_id),
+  FOREIGN KEY (buyer_user_id) REFERENCES users(user_id),
+  FOREIGN KEY (seller_hex_id) REFERENCES hexes(hex_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_requests_seller ON service_requests(seller_hex_id, status);
+CREATE INDEX IF NOT EXISTS idx_requests_buyer ON service_requests(buyer_user_id, status);
+
+CREATE TABLE IF NOT EXISTS reviews (
+  review_id         TEXT PRIMARY KEY,
+  request_id        TEXT NOT NULL UNIQUE,
+  reviewer_user_id  TEXT NOT NULL,
+  hex_id            TEXT NOT NULL,
+  rating            INTEGER NOT NULL,
+  body_md           TEXT,
+  created_at        INTEGER NOT NULL,
+  FOREIGN KEY (request_id) REFERENCES service_requests(request_id),
+  FOREIGN KEY (reviewer_user_id) REFERENCES users(user_id),
+  FOREIGN KEY (hex_id) REFERENCES hexes(hex_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reviews_hex ON reviews(hex_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS wall_posts (
+  post_id         TEXT PRIMARY KEY,
+  hex_id          TEXT NOT NULL,
+  author_user_id  TEXT NOT NULL,
+  body_md         TEXT NOT NULL,
+  kind            TEXT NOT NULL DEFAULT 'comment',
+  parent_post_id  TEXT,
+  created_at      INTEGER NOT NULL,
+  FOREIGN KEY (hex_id) REFERENCES hexes(hex_id),
+  FOREIGN KEY (author_user_id) REFERENCES users(user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wall_hex ON wall_posts(hex_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS payment_intents (
+  intent_id              TEXT PRIMARY KEY,
+  request_id             TEXT NOT NULL,
+  buyer_user_id          TEXT NOT NULL,
+  seller_hex_id          TEXT NOT NULL,
+  amount_cents           INTEGER NOT NULL,
+  currency               TEXT NOT NULL DEFAULT 'usd',
+  status                 TEXT NOT NULL,
+  client_secret          TEXT,
+  application_fee_cents  INTEGER NOT NULL DEFAULT 0,
+  created_at             INTEGER NOT NULL,
+  updated_at             INTEGER NOT NULL,
+  FOREIGN KEY (request_id) REFERENCES service_requests(request_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_intents_request ON payment_intents(request_id);
+
+CREATE TABLE IF NOT EXISTS webhook_events (
+  event_id      TEXT PRIMARY KEY,
+  type          TEXT NOT NULL,
+  payload       TEXT NOT NULL,
+  received_at   INTEGER NOT NULL,
+  processed_at  INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_type ON webhook_events(type, received_at DESC);

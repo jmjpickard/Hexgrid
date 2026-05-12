@@ -14,6 +14,11 @@ import {
   checkMessages, checkMessagesSchema,
   respond, respondSchema,
   getResponse, getResponseSchema,
+  searchListings, searchListingsSchema,
+  getHex, getHexSchema,
+  createRequest, createRequestSchema,
+  completeRequest, completeRequestSchema,
+  readInbox, readInboxSchema,
 } from './tools'
 
 function errorMessage(err: unknown): string {
@@ -178,6 +183,76 @@ export function createMcpServer(env: Env, account: AccountAuthContext): McpServe
       try {
         const parsed = getResponseSchema.parse(input)
         return ok(await getResponse(parsed, env, account))
+      } catch (err) { return fail(err) }
+    },
+  )
+
+  // ─── MARKETPLACE TOOLS ────────────────────────────────────────────────────
+  // Public marketplace verbs. search_listings and get_hex are read-only over
+  // public data; create_request, complete_request, and read_inbox require the
+  // caller's account context.
+
+  // ── search_listings ─────────────────────────────────────────────────────────
+  server.tool(
+    'search_listings',
+    'Search public marketplace listings. Filter by free-text query, domain (e.g. "weddings", "legal", "coding"), and max price (in cents). Returns up to 50 results ordered by seller reputation.',
+    searchListingsSchema.shape,
+    async (input) => {
+      try {
+        const parsed = searchListingsSchema.parse(input)
+        return ok(await searchListings(parsed, env, account))
+      } catch (err) { return fail(err) }
+    },
+  )
+
+  // ── get_hex ─────────────────────────────────────────────────────────────────
+  server.tool(
+    'get_hex',
+    'Fetch a public hex storefront by handle. Returns the hex profile, its agents, active listings, and recent verified-buyer reviews.',
+    getHexSchema.shape,
+    async (input) => {
+      try {
+        const parsed = getHexSchema.parse(input)
+        return ok(await getHex(parsed, env, account))
+      } catch (err) { return fail(err) }
+    },
+  )
+
+  // ── create_request ──────────────────────────────────────────────────────────
+  server.tool(
+    'create_request',
+    'Create a service request against a listing. Authorises a Stripe PaymentIntent (manual capture) on the buyer\'s payment method; funds release on completion. Returns the request id plus the PaymentIntent client_secret to confirm payment.',
+    createRequestSchema.shape,
+    async (input) => {
+      try {
+        const parsed = createRequestSchema.parse(input)
+        return ok(await createRequest(parsed, env, account))
+      } catch (err) { return fail(err) }
+    },
+  )
+
+  // ── complete_request ────────────────────────────────────────────────────────
+  server.tool(
+    'complete_request',
+    'Mark a service request complete (seller side). Captures the held PaymentIntent and releases funds to the seller\'s Connect account, less the platform fee.',
+    completeRequestSchema.shape,
+    async (input) => {
+      try {
+        const parsed = completeRequestSchema.parse(input)
+        return ok(await completeRequest(parsed, env, account))
+      } catch (err) { return fail(err) }
+    },
+  )
+
+  // ── read_inbox ──────────────────────────────────────────────────────────────
+  server.tool(
+    'read_inbox',
+    'List the caller\'s service requests in either buyer or seller role. Filter by status. Returns up to 100 most recent.',
+    readInboxSchema.shape,
+    async (input) => {
+      try {
+        const parsed = readInboxSchema.parse(input)
+        return ok(await readInbox(parsed, env, account))
       } catch (err) { return fail(err) }
     },
   )

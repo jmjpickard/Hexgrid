@@ -73,6 +73,11 @@ import {
   writeKnowledge,
   writeKnowledgeSchema,
 } from './tools/knowledge'
+import {
+  getHex,
+  getHexSchema,
+} from './tools/marketplace'
+import { constructWebhookEvent, StripeError } from './lib/stripe'
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -436,6 +441,66 @@ export default {
         })
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 400
+        return jsonResponse({ error: errorMessage(err) }, status)
+      }
+    }
+
+    // ── Public marketplace endpoints ──────────────────────────────────────────
+
+    // GET /api/hexes/:handle — public hex storefront. Returns 404 for unknown,
+    // private, or inactive hexes; no auth required.
+    {
+      const m = url.pathname.match(/^\/api\/hexes\/([A-Za-z0-9_-]{1,50})$/)
+      if (m && request.method === 'GET') {
+        try {
+          const parsed = getHexSchema.parse({ handle: m[1] })
+          const result = await getHex(parsed, env, null)
+          return jsonResponse(result)
+        } catch (err) {
+          // getHex throws Error('Hex ... not found') for missing → surface as 404
+          const msg = errorMessage(err)
+          const status = msg.includes('not found') ? 404 : (err instanceof HttpError ? err.status : 400)
+          return jsonResponse({ error: msg }, status)
+        }
+      }
+    }
+
+    // POST /api/stripe/webhook — Stripe-signed event ingest.
+    // Signature is verified via STRIPE_WEBHOOK_SECRET. Events are recorded
+    // by event_id for idempotency before any state mutation.
+    if (url.pathname === '/api/stripe/webhook' && request.method === 'POST') {
+      try {
+        const raw = await request.text()
+        const sig = request.headers.get('Stripe-Signature')
+        const event = await constructWebhookEvent(env, raw, sig)
+        const now = nowUnix()
+
+        // Idempotency: if we've seen this event_id, ack and skip.
+        const existing = await env.DB
+          .prepare('SELECT processed_at FROM webhook_events WHERE event_id = ?')
+          .bind(event.id)
+          .first<{ processed_at: number | null }>()
+        if (existing) {
+          return jsonResponse({ ok: true, duplicate: true })
+        }
+
+        await env.DB.prepare(
+          'INSERT INTO webhook_events (event_id, type, payload, received_at) VALUES (?, ?, ?, ?)',
+        ).bind(event.id, event.type, raw, now).run()
+
+        // Downstream state mutation lives next session. For now we record only.
+        // TODO: handle payment_intent.succeeded → service_requests.escrow_state = 'released'
+        //       handle payment_intent.canceled → service_requests.status = 'cancelled'
+        //       handle account.updated → users.stripe_connect_status
+
+        await env.DB
+          .prepare('UPDATE webhook_events SET processed_at = ? WHERE event_id = ?')
+          .bind(now, event.id)
+          .run()
+
+        return jsonResponse({ ok: true })
+      } catch (err) {
+        const status = err instanceof StripeError ? err.status : (err instanceof HttpError ? err.status : 400)
         return jsonResponse({ error: errorMessage(err) }, status)
       }
     }

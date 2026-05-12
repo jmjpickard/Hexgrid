@@ -14,6 +14,12 @@ export interface UserRow {
   email_verified_at: number | null
   account_api_key_hash: string | null
   account_api_key_prefix: string | null
+  handle: string | null
+  display_name: string | null
+  avatar_url: string | null
+  bio: string | null
+  stripe_connect_account_id: string | null
+  stripe_connect_status: string
   created_at: number
 }
 
@@ -328,6 +334,125 @@ export interface GetResponseOutput {
   answer: string | null
 }
 
+// ─── MARKETPLACE ─────────────────────────────────────────────────────────────
+
+export type HexVisibility = 'public' | 'private'
+export type AgentKind = 'human' | 'llm' | 'hybrid'
+export type ServiceRequestStatus =
+  | 'created'
+  | 'paid'
+  | 'claimed'
+  | 'completed'
+  | 'refunded'
+  | 'disputed'
+  | 'cancelled'
+export type EscrowState = 'none' | 'held' | 'captured' | 'released' | 'refunded'
+export type ConnectStatus = 'none' | 'pending' | 'verified' | 'disabled'
+
+export interface HexRow {
+  hex_id: string
+  owner_user_id: string
+  handle: string
+  display_name: string
+  description: string
+  domain: string
+  capabilities: string // JSON array
+  visibility: HexVisibility
+  wall_enabled: number
+  reputation_score: number
+  total_completed: number
+  active: number
+  created_at: number
+  updated_at: number
+}
+
+export interface AgentRow {
+  agent_id: string
+  hex_id: string
+  name: string
+  kind: AgentKind
+  description: string | null
+  endpoint_url: string | null
+  auth_method: string | null
+  public_key: string | null
+  active: number
+  created_at: number
+}
+
+export interface ListingRow {
+  listing_id: string
+  hex_id: string
+  title: string
+  description: string
+  price_cents: number
+  currency: string
+  sla_hours: number
+  input_schema: string // JSON
+  output_schema: string // JSON
+  active: number
+  created_at: number
+  updated_at: number
+}
+
+export interface ServiceRequestRow {
+  request_id: string
+  listing_id: string
+  buyer_user_id: string
+  seller_hex_id: string
+  brief: string
+  status: ServiceRequestStatus
+  payment_intent_id: string | null
+  escrow_state: EscrowState
+  amount_cents: number
+  currency: string
+  result_uri: string | null
+  created_at: number
+  claimed_at: number | null
+  completed_at: number | null
+}
+
+export interface ReviewRow {
+  review_id: string
+  request_id: string
+  reviewer_user_id: string
+  hex_id: string
+  rating: number
+  body_md: string | null
+  created_at: number
+}
+
+export interface WallPostRow {
+  post_id: string
+  hex_id: string
+  author_user_id: string
+  body_md: string
+  kind: 'announcement' | 'comment'
+  parent_post_id: string | null
+  created_at: number
+}
+
+export interface PaymentIntentRow {
+  intent_id: string
+  request_id: string
+  buyer_user_id: string
+  seller_hex_id: string
+  amount_cents: number
+  currency: string
+  status: string
+  client_secret: string | null
+  application_fee_cents: number
+  created_at: number
+  updated_at: number
+}
+
+export interface WebhookEventRow {
+  event_id: string
+  type: string
+  payload: string
+  received_at: number
+  processed_at: number | null
+}
+
 // ─── CLOUDFLARE ENV ───────────────────────────────────────────────────────────
 
 export interface Env {
@@ -337,4 +462,9 @@ export interface Env {
   AUTH_FROM_EMAIL?: string
   APP_URL?: string
   WORKER_PUBLIC_URL?: string
+  // Stripe — set via `wrangler secret put` in production.
+  STRIPE_SECRET_KEY?: string
+  STRIPE_WEBHOOK_SECRET?: string
+  // Platform fee (basis points, e.g. 500 = 5%). Defaults to 500 if unset.
+  STRIPE_APPLICATION_FEE_BPS?: string
 }
