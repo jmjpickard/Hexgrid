@@ -60,6 +60,9 @@ export default function Dashboard() {
           <span className="text-slate-700 text-xs font-mono hidden sm:block ml-2">dashboard</span>
         </div>
         <div className="flex items-center gap-4">
+          <a href="/dashboard/review" className="text-xs font-mono text-slate-600 hover:text-slate-300 transition-colors">
+            review queue
+          </a>
           <span className="text-xs font-mono text-slate-600">{user.email}</span>
           <div className="flex gap-1">
             {(['map', 'knowledge', 'messages'] as const).map(t => (

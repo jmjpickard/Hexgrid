@@ -1,0 +1,36 @@
+{
+  "name": "Hexgrid Factory Worker",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "workspaceFolder": "/workspaces/Hexgrid",
+  "remoteUser": "node",
+  "containerEnv": {
+    "WRANGLER_SEND_METRICS": "false",
+    "STRIPE_CLI_TELEMETRY_OPTOUT": "1"
+  },
+  "forwardPorts": [3000, 8787],
+  "portsAttributes": {
+    "3000": {
+      "label": "Next.js dashboard"
+    },
+    "8787": {
+      "label": "Cloudflare Worker"
+    }
+  },
+  "postCreateCommand": "bash -lc 'bun install --frozen-lockfile && (cd cli && npm ci) && wrangler --version && stripe --version && sqlite3 --version && wrangler d1 execute hexgrid-db --local --file=worker/src/db/schema.sql'",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "dbaeumer.vscode-eslint",
+        "esbenp.prettier-vscode",
+        "oven.bun-vscode",
+        "bradlc.vscode-tailwindcss"
+      ],
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  }
+}

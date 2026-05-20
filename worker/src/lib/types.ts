@@ -5,6 +5,28 @@ export type MessageStatus = 'pending' | 'answered' | 'expired'
 export type DeviceAuthStatus = 'pending' | 'approved' | 'consumed'
 export type KnowledgeStatus = 'candidate' | 'canonical' | 'stale' | 'archived'
 export type KnowledgeFreshness = 'stable' | 'working' | 'volatile'
+export type SettlementContractStatus =
+  | 'draft'
+  | 'open'
+  | 'assigned'
+  | 'submitted'
+  | 'validated'
+  | 'settlement_pending'
+  | 'settled_test_mode'
+  | 'cancelled'
+  | 'failed_validation'
+export type SettlementSubmissionStatus = 'submitted' | 'accepted' | 'rejected'
+export type SettlementValidationStatus = 'passed' | 'failed'
+export type SettlementValidationKind = 'json_schema' | 'unit_tests' | 'hash_match' | 'signature_check'
+export type SettlementIntentStatus =
+  | 'created'
+  | 'policy_blocked'
+  | 'awaiting_validation'
+  | 'ready_for_test_capture'
+  | 'released_test_mode'
+  | 'voided_test_mode'
+export type SettlementPolicyGateStatus = 'pending' | 'allowed' | 'blocked'
+export type SettlementIdempotencyStatus = 'processing' | 'completed' | 'rejected'
 
 // ─── DATABASE ROWS ────────────────────────────────────────────────────────────
 
@@ -131,6 +153,134 @@ export interface ConnectionRow {
   interaction_count: number
   strength: number
   last_interaction: number
+}
+
+export interface SettlementContractRow {
+  contract_id: string
+  account_id: string
+  assigned_account_id: string | null
+  title: string
+  task_schema_json: string
+  output_schema_json: string | null
+  requirements_hash: string
+  budget_cents: number
+  currency: string
+  status: SettlementContractStatus
+  idempotency_key: string
+  created_at: number
+  updated_at: number
+  opened_at: number | null
+  assigned_at: number | null
+  cancelled_at: number | null
+  settled_at: number | null
+}
+
+export interface SettlementSubmissionRow {
+  submission_id: string
+  contract_id: string
+  submitted_by_account_id: string
+  payload_hash: string
+  payload_bytes: number
+  payload_locator: string | null
+  metadata_json: string
+  status: SettlementSubmissionStatus
+  idempotency_key: string
+  created_at: number
+  updated_at: number
+  reviewed_at: number | null
+}
+
+export interface SettlementOutputHashRow {
+  output_hash_id: string
+  submission_id: string
+  output_label: string
+  algorithm: string
+  output_hash: string
+  signature: string | null
+  hash_metadata_json: string
+  created_at: number
+}
+
+export interface SettlementValidationRow {
+  validation_id: string
+  contract_id: string
+  submission_id: string
+  validator_account_id: string
+  validator_kind: SettlementValidationKind
+  status: SettlementValidationStatus
+  evidence_hash: string
+  result_json: string
+  idempotency_key: string
+  created_at: number
+}
+
+export interface SettlementIntentRow {
+  intent_id: string
+  contract_id: string
+  submission_id: string | null
+  account_id: string
+  amount_cents: number
+  currency: string
+  status: SettlementIntentStatus
+  policy_gate_status: SettlementPolicyGateStatus
+  policy_gate_reason: string | null
+  policy_gate_decision_ref: string | null
+  policy_gate_checked_at: number | null
+  stripe_mode: 'test'
+  stripe_payment_intent_id: string | null
+  stripe_customer_id: string | null
+  stripe_price_id: string | null
+  stripe_invoice_id: string | null
+  stripe_checkout_session_id: string | null
+  stripe_metadata: string
+  idempotency_key: string
+  created_at: number
+  updated_at: number
+  settled_at: number | null
+  voided_at: number | null
+}
+
+export interface SettlementIdempotencyKeyRow {
+  scope: string
+  idempotency_key: string
+  request_hash: string
+  first_seen_at: number
+  last_seen_at: number
+  status: SettlementIdempotencyStatus
+  response_ref: string | null
+}
+
+export type ApprovalDecisionState = 'pending' | 'allowed' | 'rejected'
+export type ApprovalDecisionCanonicalAction = 'approve' | 'reject' | 'change-request'
+export type ApprovalDecisionUpstreamAction = 'approve' | 'reject'
+
+export interface ApprovalDecisionAuditRow {
+  decision_id: string
+  task_id: string
+  action: ApprovalDecisionUpstreamAction
+  actor_user_id: string
+  actor_email: string
+  decision_reason: string | null
+  decision_source: string
+  idempotency_key: string
+  upstream_result_json: string
+  created_at: number
+}
+
+export interface ApprovalDecisionStateRow {
+  task_id: string
+  state: ApprovalDecisionState
+  canonical_action: ApprovalDecisionCanonicalAction | null
+  upstream_action: ApprovalDecisionUpstreamAction | null
+  decision_id: string | null
+  actor_user_id: string | null
+  actor_email: string | null
+  decision_reason: string | null
+  decision_source: string | null
+  idempotency_key: string | null
+  created_at: number
+  updated_at: number
+  decided_at: number | null
 }
 
 // ─── AUTH CONTEXT ─────────────────────────────────────────────────────────────
@@ -337,4 +487,16 @@ export interface Env {
   AUTH_FROM_EMAIL?: string
   APP_URL?: string
   WORKER_PUBLIC_URL?: string
+  TELEGRAM_BOT_TOKEN?: string
+  TELEGRAM_ALLOWED_USERS?: string
+  TELEGRAM_WEBHOOK_SECRET?: string
+  TELEGRAM_CALLBACK_SIGNING_SECRET?: string
+  TELEGRAM_REVIEW_CHAT_ID?: string
+  CONTROL_PLANE_API_TOKEN?: string
+  KANBAN_REVIEW_BACKEND_URL?: string
+  KANBAN_REVIEW_BACKEND_TOKEN?: string
+  APPROVAL_BACKEND_BASE_URL?: string
+  APPROVAL_BACKEND_TOKEN?: string
+  APPROVAL_ALLOWED_EMAILS?: string
+  FACTORY_BRAIN_PATH?: string
 }

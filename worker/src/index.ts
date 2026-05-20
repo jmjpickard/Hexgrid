@@ -73,6 +73,47 @@ import {
   writeKnowledge,
   writeKnowledgeSchema,
 } from './tools/knowledge'
+import {
+  asHttpError as settlementHttpError,
+  createContractSchema,
+  createSettlementContractForAccount,
+  createSettlementIntentForContract,
+  createSettlementIntentSchema,
+  createSettlementSubmissionForContract,
+  createSubmissionSchema,
+  getSettlementContractForAccount,
+  recordOutputHashSchema,
+  recordSettlementOutputHash,
+  recordSettlementValidationForSubmission,
+  recordValidationSchema,
+} from './settlement/service'
+import {
+  ApprovalBackendError,
+  createApprovalBackend,
+  parseAllowedApproverEmails,
+  type ReviewQueueStatus,
+} from './control-plane/approval-backend'
+import {
+  buildKanbanReviewCallbackData,
+  createTelegramApiClient,
+  parseKanbanReviewCallbackData,
+  verifyKanbanReviewCallbackData,
+} from './control-plane/kanban-review-approval'
+import {
+  applyReviewDecision,
+  buildReviewPacket,
+  formatReviewPacket,
+  ReviewDecisionError,
+} from './control-plane/review-approval-core'
+import {
+  parseAllowedTelegramUsers,
+  validateTelegramWebhookSecret,
+} from './control-plane/telegram'
+import {
+  createReviewAuditStore,
+  ensureReviewDecisionPending,
+  listReviewDecisionAudit,
+} from './control-plane/review-decision-store'
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -114,6 +155,57 @@ const deviceAuthPollSchema = z.object({
   device_code: z.string().min(10).max(300),
 })
 
+const settlementContractPathPattern = /^\/api\/settlement\/contracts\/([^/]+)$/
+const settlementContractSubmissionsPathPattern = /^\/api\/settlement\/contracts\/([^/]+)\/submissions$/
+const settlementContractIntentsPathPattern = /^\/api\/settlement\/contracts\/([^/]+)\/intents$/
+const settlementSubmissionHashesPathPattern = /^\/api\/settlement\/submissions\/([^/]+)\/hashes$/
+const settlementSubmissionValidationsPathPattern = /^\/api\/settlement\/submissions\/([^/]+)\/validations$/
+const reviewTaskPathPattern = /^\/api\/review\/tasks\/([^/]+)$/
+const reviewTaskDecisionsPathPattern = /^\/api\/review\/tasks\/([^/]+)\/decisions$/
+const reviewTaskDecisionActionPathPattern = /^\/api\/review\/tasks\/([^/]+)\/decision$/
+const reviewTelegramDispatchPath = '/api/review/telegram/dispatch'
+const reviewTelegramWebhookPath = '/api/review/telegram/webhook'
+
+const reviewDecisionSchema = z.object({
+  action: z.enum(['approve', 'reject', 'change-request']),
+  reason: z.string().trim().max(2000).optional(),
+  idempotency_key: z.string().trim().min(8).max(200).optional(),
+})
+
+const reviewTelegramDispatchSchema = z.object({
+  task_id: z.string().trim().min(4).max(120),
+  chat_id: z.string().trim().min(1).max(120).optional(),
+})
+
+const REVIEW_QUEUE_STATUSES: ReviewQueueStatus[] = ['running', 'blocked', 'review-required']
+
+function parseReviewQueueStatuses(raw: string | null): ReviewQueueStatus[] {
+  if (!raw) return REVIEW_QUEUE_STATUSES
+
+  const parsed = raw
+    .split(',')
+    .map(value => value.trim())
+    .filter((value): value is ReviewQueueStatus =>
+      value === 'running' || value === 'blocked' || value === 'review-required',
+    )
+
+  if (parsed.length === 0) return REVIEW_QUEUE_STATUSES
+  return [...new Set(parsed)]
+}
+
+function hasControlPlaneToken(request: Request, env: Env): boolean {
+  const expected = env.CONTROL_PLANE_API_TOKEN?.trim()
+  if (!expected) return false
+
+  const explicitHeader = request.headers.get('X-Control-Plane-Token')?.trim()
+  if (explicitHeader && explicitHeader === expected) return true
+
+  const authHeader = request.headers.get('Authorization')
+  if (!authHeader) return false
+  const [scheme, value] = authHeader.split(' ')
+  return scheme?.toLowerCase() === 'bearer' && value?.trim() === expected
+}
+
 function normaliseEmail(input: string): string {
   return input.trim().toLowerCase()
 }
@@ -147,7 +239,7 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, Idempotency-Key, X-Control-Plane-Token, X-Policy-Gate-Decision-Ref',
     'Access-Control-Allow-Credentials': 'true',
     'Vary': 'Origin',
   }
@@ -160,6 +252,24 @@ async function requireSessionUser(request: Request, env: Env): Promise<SessionUs
   const user = await getSessionUserByTokenHash(env.DB, tokenHash, nowUnix())
   if (!user) throw new HttpError(401, 'Invalid or expired session')
   if (!user.email_verified_at) throw new HttpError(403, 'Email not verified')
+  return user
+}
+
+async function requireApprovalActor(request: Request, env: Env): Promise<SessionUser> {
+  const user = await requireSessionUser(request, env)
+  const allowlist = parseAllowedApproverEmails(env.APPROVAL_ALLOWED_EMAILS)
+
+  if (allowlist.size === 0) {
+    if (env.ENVIRONMENT === 'production') {
+      throw new HttpError(503, 'Approval allowlist is not configured for production')
+    }
+    return user
+  }
+
+  if (!allowlist.has(user.email.toLowerCase())) {
+    throw new HttpError(403, 'User is not allowed to approve or reject review tasks')
+  }
+
   return user
 }
 
@@ -183,6 +293,29 @@ async function requireCliUser(
   return { user, tokenHash }
 }
 
+function requireIdempotencyKey(request: Request): string {
+  const idempotencyKey = request.headers.get('Idempotency-Key')?.trim()
+  if (!idempotencyKey) {
+    throw new HttpError(400, 'Missing Idempotency-Key header')
+  }
+  if (idempotencyKey.length > 200) {
+    throw new HttpError(400, 'Idempotency-Key is too long')
+  }
+  return idempotencyKey
+}
+
+function readPolicyGateDecisionRef(request: Request): string | null {
+  const decisionRef = request.headers.get('X-Policy-Gate-Decision-Ref')?.trim()
+  if (!decisionRef) return null
+  if (decisionRef.length < 8) {
+    throw new HttpError(400, 'X-Policy-Gate-Decision-Ref must be at least 8 characters')
+  }
+  if (decisionRef.length > 255) {
+    throw new HttpError(400, 'X-Policy-Gate-Decision-Ref is too long')
+  }
+  return decisionRef
+}
+
 function isProduction(env: Env): boolean {
   return env.ENVIRONMENT === 'production'
 }
@@ -196,6 +329,15 @@ export default {
         status,
         headers: { ...corsHeaders, ...(extraHeaders ?? {}) },
       })
+
+    const settlementContractMatch = url.pathname.match(settlementContractPathPattern)
+    const settlementContractSubmissionsMatch = url.pathname.match(settlementContractSubmissionsPathPattern)
+    const settlementContractIntentsMatch = url.pathname.match(settlementContractIntentsPathPattern)
+    const settlementSubmissionHashesMatch = url.pathname.match(settlementSubmissionHashesPathPattern)
+    const settlementSubmissionValidationsMatch = url.pathname.match(settlementSubmissionValidationsPathPattern)
+    const reviewTaskMatch = url.pathname.match(reviewTaskPathPattern)
+    const reviewTaskDecisionsMatch = url.pathname.match(reviewTaskDecisionsPathPattern)
+    const reviewTaskDecisionActionMatch = url.pathname.match(reviewTaskDecisionActionPathPattern)
 
     if (request.method === 'OPTIONS') {
       return new Response(null, { headers: corsHeaders })
@@ -450,6 +592,490 @@ export default {
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 401
         return jsonResponse({ error: errorMessage(err) }, status)
+      }
+    }
+
+    // POST /api/review/telegram/dispatch — send compact review packet to CEO Telegram
+    if (url.pathname === reviewTelegramDispatchPath && request.method === 'POST') {
+      try {
+        const authenticatedByControlToken = hasControlPlaneToken(request, env)
+        if (!authenticatedByControlToken) {
+          await requireApprovalActor(request, env)
+        }
+
+        if (!env.TELEGRAM_BOT_TOKEN) {
+          throw new HttpError(503, 'TELEGRAM_BOT_TOKEN is not configured')
+        }
+        if (!env.TELEGRAM_CALLBACK_SIGNING_SECRET) {
+          throw new HttpError(503, 'TELEGRAM_CALLBACK_SIGNING_SECRET is not configured')
+        }
+
+        const body = reviewTelegramDispatchSchema.parse(await request.json())
+        const chatId = body.chat_id ?? env.TELEGRAM_REVIEW_CHAT_ID
+        if (!chatId) {
+          throw new HttpError(400, 'Missing chat_id and TELEGRAM_REVIEW_CHAT_ID is not configured')
+        }
+
+        const backend = createApprovalBackend(env)
+        const packet = buildReviewPacket(await backend.getTask(body.task_id))
+        const packetText = formatReviewPacket(packet)
+        const issuedAtUnix = nowUnix()
+        const decisionState = await ensureReviewDecisionPending(env.DB, packet.task_id, issuedAtUnix)
+        const nonceSeed = generateToken(6).replace(/[^A-Za-z0-9]/g, '')
+        const nonce = (nonceSeed + String(issuedAtUnix)).slice(0, 8)
+
+        const approveCallbackData = await buildKanbanReviewCallbackData({
+          action: 'approve',
+          taskId: packet.task_id,
+          issuedAtUnix,
+          nonce,
+          secret: env.TELEGRAM_CALLBACK_SIGNING_SECRET,
+        })
+        const rejectCallbackData = await buildKanbanReviewCallbackData({
+          action: 'reject',
+          taskId: packet.task_id,
+          issuedAtUnix,
+          nonce,
+          secret: env.TELEGRAM_CALLBACK_SIGNING_SECRET,
+        })
+
+        if (approveCallbackData.length > 64 || rejectCallbackData.length > 64) {
+          throw new HttpError(500, 'Telegram callback payload exceeds 64-byte limit')
+        }
+
+        const telegramClient = createTelegramApiClient(env.TELEGRAM_BOT_TOKEN)
+        const sent = await telegramClient.sendMessage({
+          chat_id: chatId,
+          text: packetText,
+          reply_markup: {
+            inline_keyboard: [[
+              { text: 'Approve ✅', callback_data: approveCallbackData },
+              { text: 'Reject ❌', callback_data: rejectCallbackData },
+            ]],
+          },
+        })
+
+        return jsonResponse({
+          ok: true,
+          task_id: packet.task_id,
+          message_id: sent.messageId,
+          chat_id: chatId,
+          issued_at_unix: issuedAtUnix,
+          decision_state: decisionState,
+          callback_version: 'hgr1',
+          packet: {
+            summary: packet.summary,
+            changed_files: packet.changed_files,
+            verification: packet.verification,
+            residual_risks: packet.residual_risks,
+          },
+        })
+      } catch (err) {
+        if (err instanceof ApprovalBackendError) {
+          return jsonResponse({ error: err.message, code: err.code }, err.status)
+        }
+        const status = err instanceof HttpError ? err.status : 400
+        return jsonResponse({ error: errorMessage(err) }, status)
+      }
+    }
+
+    // POST /api/review/telegram/webhook — apply Telegram approve/reject callbacks
+    if (url.pathname === reviewTelegramWebhookPath && request.method === 'POST') {
+      try {
+        if (!env.TELEGRAM_WEBHOOK_SECRET) {
+          throw new HttpError(503, 'TELEGRAM_WEBHOOK_SECRET is not configured')
+        }
+        if (!env.TELEGRAM_ALLOWED_USERS) {
+          throw new HttpError(503, 'TELEGRAM_ALLOWED_USERS is not configured')
+        }
+        if (!env.TELEGRAM_CALLBACK_SIGNING_SECRET) {
+          throw new HttpError(503, 'TELEGRAM_CALLBACK_SIGNING_SECRET is not configured')
+        }
+        if (!env.TELEGRAM_BOT_TOKEN) {
+          throw new HttpError(503, 'TELEGRAM_BOT_TOKEN is not configured')
+        }
+
+        if (!validateTelegramWebhookSecret(request.headers, env.TELEGRAM_WEBHOOK_SECRET)) {
+          throw new HttpError(401, 'Invalid Telegram webhook secret')
+        }
+
+        const update = await request.json() as {
+          callback_query?: {
+            id: string
+            from: { id: string | number; username?: string }
+            data?: string
+          }
+        }
+
+        const callbackQuery = update.callback_query
+        if (!callbackQuery?.data) {
+          return jsonResponse({ ok: true, ignored: true, reason: 'no_callback_query' })
+        }
+
+        const telegramClient = createTelegramApiClient(env.TELEGRAM_BOT_TOKEN)
+        const telegramUserId = String(callbackQuery.from.id)
+        const callbackPayloadHash = await sha256(callbackQuery.data)
+
+        const allowedUsers = parseAllowedTelegramUsers(env.TELEGRAM_ALLOWED_USERS)
+        if (!allowedUsers.has(telegramUserId)) {
+          await telegramClient.answerCallbackQuery({
+            callback_query_id: callbackQuery.id,
+            text: 'You are not allowed to approve this task.',
+            show_alert: true,
+          })
+          return jsonResponse({
+            ok: false,
+            code: 'telegram_user_not_allowed',
+            task_id: null,
+            callback_query_id: callbackQuery.id,
+            telegram_user_id: telegramUserId,
+            callback_payload_hash: callbackPayloadHash,
+          }, 403)
+        }
+
+        const parsedCallback = parseKanbanReviewCallbackData(callbackQuery.data)
+        const signatureValid = await verifyKanbanReviewCallbackData(parsedCallback, env.TELEGRAM_CALLBACK_SIGNING_SECRET)
+        if (!signatureValid) {
+          await telegramClient.answerCallbackQuery({
+            callback_query_id: callbackQuery.id,
+            text: 'Invalid or expired approval token.',
+            show_alert: true,
+          })
+          return jsonResponse({
+            ok: false,
+            code: 'invalid_callback_signature',
+            task_id: parsedCallback.taskId,
+            action: parsedCallback.action,
+            callback_query_id: callbackQuery.id,
+            telegram_user_id: telegramUserId,
+            callback_payload_hash: callbackPayloadHash,
+          }, 400)
+        }
+
+        const taskId = parsedCallback.taskId
+        const action = parsedCallback.action
+        const idempotencyKey = `telegram:${callbackPayloadHash.slice(0, 24)}`
+
+        const backend = createApprovalBackend(env)
+        const now = nowUnix()
+        const reason = action === 'approve'
+          ? `Approved by Telegram user ${telegramUserId} at ${new Date(now * 1000).toISOString()}.`
+          : `Rejected by Telegram user ${telegramUserId} at ${new Date(now * 1000).toISOString()}; follow-up changes required before re-review.`
+
+        const decision = await applyReviewDecision(
+          backend,
+          createReviewAuditStore(env.DB),
+          {
+            task_id: taskId,
+            action,
+            reason,
+            actor_user_id: `telegram:${telegramUserId}`,
+            actor_email: `telegram+${telegramUserId}@local`,
+            source: 'telegram',
+            idempotency_key: idempotencyKey,
+            audit_context: {
+              telegram: {
+                callback_query_id: callbackQuery.id,
+                callback_payload_hash: callbackPayloadHash,
+                telegram_user_id: telegramUserId,
+                telegram_username: callbackQuery.from.username ?? null,
+              },
+            },
+          },
+          {
+            nowUnix: () => now,
+          },
+        )
+
+        await telegramClient.answerCallbackQuery({
+          callback_query_id: callbackQuery.id,
+          text: decision.idempotent_replay
+            ? 'Decision already recorded.'
+            : decision.action === 'approve'
+              ? 'Approved and unblocked.'
+              : 'Rejected and kept blocked.',
+        })
+
+        return jsonResponse({
+          ok: true,
+          task_id: decision.task_id,
+          action: decision.action,
+          upstream_action: decision.upstream_action,
+          decision_id: decision.decision_id,
+          decision_reason: decision.decision_reason,
+          decision_source: decision.decision_source,
+          state: decision.state,
+          idempotency_key: decision.idempotency_key,
+          idempotent_replay: decision.idempotent_replay,
+          created_at: decision.created_at,
+          kanban_semantics: decision.kanban_semantics,
+          upstream_result: decision.upstream_result,
+          callback_query_id: callbackQuery.id,
+          callback_payload_hash: callbackPayloadHash,
+          telegram_user_id: telegramUserId,
+        })
+      } catch (err) {
+        if (err instanceof ApprovalBackendError) {
+          return jsonResponse({ error: err.message, code: err.code }, err.status)
+        }
+        if (err instanceof ReviewDecisionError) {
+          return jsonResponse({ error: err.message, code: err.code }, err.status)
+        }
+        const status = err instanceof HttpError ? err.status : 400
+        return jsonResponse({ error: errorMessage(err) }, status)
+      }
+    }
+
+    // GET /api/review/queue — kanban queue view (running/blocked/review-required)
+    if (url.pathname === '/api/review/queue' && request.method === 'GET') {
+      try {
+        await requireSessionUser(request, env)
+        const backend = createApprovalBackend(env)
+        const statuses = parseReviewQueueStatuses(url.searchParams.get('statuses'))
+        const response = await backend.listQueue(statuses)
+        return jsonResponse(response)
+      } catch (err) {
+        if (err instanceof ApprovalBackendError) {
+          return jsonResponse({ error: err.message, code: err.code }, err.status)
+        }
+        const status = err instanceof HttpError ? err.status : 400
+        return jsonResponse({ error: errorMessage(err) }, status)
+      }
+    }
+
+    // GET /api/review/tasks/:task_id — review packet detail
+    if (reviewTaskMatch && request.method === 'GET') {
+      try {
+        await requireSessionUser(request, env)
+        const backend = createApprovalBackend(env)
+        const taskId = decodeURIComponent(reviewTaskMatch[1] ?? '')
+        const detail = await backend.getTask(taskId)
+        const decisionState = await ensureReviewDecisionPending(env.DB, taskId)
+        return jsonResponse({ ...detail, review_decision_state: decisionState })
+      } catch (err) {
+        if (err instanceof ApprovalBackendError) {
+          return jsonResponse({ error: err.message, code: err.code }, err.status)
+        }
+        const status = err instanceof HttpError ? err.status : 400
+        return jsonResponse({ error: errorMessage(err) }, status)
+      }
+    }
+
+    // GET /api/review/tasks/:task_id/decisions — local audit trail for decisions
+    if (reviewTaskDecisionsMatch && request.method === 'GET') {
+      try {
+        await requireSessionUser(request, env)
+        const taskId = decodeURIComponent(reviewTaskDecisionsMatch[1] ?? '')
+        const decisionState = await ensureReviewDecisionPending(env.DB, taskId)
+        const rows = await listReviewDecisionAudit(env.DB, taskId)
+        return jsonResponse({
+          task_id: taskId,
+          state: decisionState,
+          decisions: rows.map(row => {
+            let upstreamResult: unknown = row.upstream_result_json
+            try {
+              upstreamResult = JSON.parse(row.upstream_result_json)
+            } catch {
+              // keep raw string when upstream payload is not valid JSON
+            }
+            const canonicalAction =
+              upstreamResult && typeof upstreamResult === 'object' && !Array.isArray(upstreamResult)
+                && ((upstreamResult as { canonical_action?: unknown }).canonical_action === 'approve'
+                  || (upstreamResult as { canonical_action?: unknown }).canonical_action === 'reject'
+                  || (upstreamResult as { canonical_action?: unknown }).canonical_action === 'change-request')
+                ? (upstreamResult as { canonical_action: 'approve' | 'reject' | 'change-request' }).canonical_action
+                : row.action
+
+            return {
+              decision_id: row.decision_id,
+              task_id: row.task_id,
+              action: canonicalAction,
+              upstream_action: row.action,
+              actor_user_id: row.actor_user_id,
+              actor_email: row.actor_email,
+              decision_reason: row.decision_reason,
+              decision_source: row.decision_source,
+              idempotency_key: row.idempotency_key,
+              created_at: row.created_at,
+              upstream_result: upstreamResult,
+            }
+          }),
+        })
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 400
+        return jsonResponse({ error: errorMessage(err) }, status)
+      }
+    }
+
+    // POST /api/review/tasks/:task_id/decision — approve/reject/change-request via shared approval backend
+    if (reviewTaskDecisionActionMatch && request.method === 'POST') {
+      try {
+        const actor = await requireApprovalActor(request, env)
+        const taskId = decodeURIComponent(reviewTaskDecisionActionMatch[1] ?? '')
+        const body = reviewDecisionSchema.parse(await request.json())
+        const reason = body.reason?.trim() || null
+        const idempotencyKey =
+          body.idempotency_key ||
+          request.headers.get('Idempotency-Key')?.trim() ||
+          crypto.randomUUID()
+
+        const backend = createApprovalBackend(env)
+        const decision = await applyReviewDecision(
+          backend,
+          createReviewAuditStore(env.DB),
+          {
+            task_id: taskId,
+            action: body.action,
+            reason,
+            actor_user_id: actor.user_id,
+            actor_email: actor.email,
+            source: 'dashboard',
+            idempotency_key: idempotencyKey,
+          },
+        )
+
+        return jsonResponse({
+          ok: true,
+          task_id: decision.task_id,
+          action: decision.action,
+          upstream_action: decision.upstream_action,
+          decision_id: decision.decision_id,
+          decision_reason: decision.decision_reason,
+          decision_source: decision.decision_source,
+          state: decision.state,
+          actor_email: actor.email,
+          idempotency_key: decision.idempotency_key,
+          idempotent_replay: decision.idempotent_replay,
+          created_at: decision.created_at,
+          kanban_semantics: decision.kanban_semantics,
+          upstream_result: decision.upstream_result,
+        })
+      } catch (err) {
+        if (err instanceof ApprovalBackendError) {
+          return jsonResponse({ error: err.message, code: err.code }, err.status)
+        }
+        if (err instanceof ReviewDecisionError) {
+          return jsonResponse({ error: err.message, code: err.code }, err.status)
+        }
+        const status = err instanceof HttpError ? err.status : 400
+        return jsonResponse({ error: errorMessage(err) }, status)
+      }
+    }
+
+    // POST /api/settlement/contracts
+    if (url.pathname === '/api/settlement/contracts' && request.method === 'POST') {
+      try {
+        const user = await requireSessionUser(request, env)
+        const idempotencyKey = requireIdempotencyKey(request)
+        const body = createContractSchema.parse(await request.json())
+        const result = await createSettlementContractForAccount(body, env, { account_id: user.user_id }, idempotencyKey)
+        return jsonResponse(result, result.replayed ? 200 : 201)
+      } catch (err) {
+        const { status, message } = settlementHttpError(err)
+        return jsonResponse({ error: message }, status)
+      }
+    }
+
+    // GET /api/settlement/contracts/:contract_id
+    if (settlementContractMatch && request.method === 'GET') {
+      try {
+        const user = await requireSessionUser(request, env)
+        const contractId = decodeURIComponent(settlementContractMatch[1] ?? '')
+        const result = await getSettlementContractForAccount(contractId, env, { account_id: user.user_id })
+        return jsonResponse(result)
+      } catch (err) {
+        const { status, message } = settlementHttpError(err)
+        return jsonResponse({ error: message }, status)
+      }
+    }
+
+    // POST /api/settlement/contracts/:contract_id/submissions
+    if (settlementContractSubmissionsMatch && request.method === 'POST') {
+      try {
+        const user = await requireSessionUser(request, env)
+        const idempotencyKey = requireIdempotencyKey(request)
+        const contractId = decodeURIComponent(settlementContractSubmissionsMatch[1] ?? '')
+        const body = createSubmissionSchema.parse(await request.json())
+        const result = await createSettlementSubmissionForContract(
+          contractId,
+          body,
+          env,
+          { account_id: user.user_id },
+          idempotencyKey,
+        )
+        return jsonResponse(result, result.replayed ? 200 : 201)
+      } catch (err) {
+        const { status, message } = settlementHttpError(err)
+        return jsonResponse({ error: message }, status)
+      }
+    }
+
+    // POST /api/settlement/submissions/:submission_id/hashes
+    if (settlementSubmissionHashesMatch && request.method === 'POST') {
+      try {
+        const user = await requireSessionUser(request, env)
+        const idempotencyKey = requireIdempotencyKey(request)
+        const submissionId = decodeURIComponent(settlementSubmissionHashesMatch[1] ?? '')
+        const body = recordOutputHashSchema.parse(await request.json())
+        const result = await recordSettlementOutputHash(
+          submissionId,
+          body,
+          env,
+          { account_id: user.user_id },
+          idempotencyKey,
+        )
+        return jsonResponse(result, result.replayed ? 200 : 201)
+      } catch (err) {
+        const { status, message } = settlementHttpError(err)
+        return jsonResponse({ error: message }, status)
+      }
+    }
+
+    // POST /api/settlement/submissions/:submission_id/validations
+    if (settlementSubmissionValidationsMatch && request.method === 'POST') {
+      try {
+        const user = await requireSessionUser(request, env)
+        const idempotencyKey = requireIdempotencyKey(request)
+        const submissionId = decodeURIComponent(settlementSubmissionValidationsMatch[1] ?? '')
+        const body = recordValidationSchema.parse(await request.json())
+        const result = await recordSettlementValidationForSubmission(
+          submissionId,
+          body,
+          env,
+          { account_id: user.user_id },
+          idempotencyKey,
+        )
+        return jsonResponse(result, result.replayed ? 200 : 201)
+      } catch (err) {
+        const { status, message } = settlementHttpError(err)
+        return jsonResponse({ error: message }, status)
+      }
+    }
+
+    // POST /api/settlement/contracts/:contract_id/intents
+    if (settlementContractIntentsMatch && request.method === 'POST') {
+      try {
+        const user = await requireSessionUser(request, env)
+        const idempotencyKey = requireIdempotencyKey(request)
+        const controlPlaneApproved = hasControlPlaneToken(request, env)
+        const headerDecisionRef = readPolicyGateDecisionRef(request)
+        const contractId = decodeURIComponent(settlementContractIntentsMatch[1] ?? '')
+        const body = createSettlementIntentSchema.parse(await request.json())
+        const result = await createSettlementIntentForContract(
+          contractId,
+          body,
+          env,
+          { account_id: user.user_id },
+          idempotencyKey,
+          {
+            control_plane_approved: controlPlaneApproved,
+            decision_ref: headerDecisionRef ?? body.policy_gate_decision_ref ?? null,
+          },
+        )
+        return jsonResponse(result, result.replayed ? 200 : 201)
+      } catch (err) {
+        const { status, message } = settlementHttpError(err)
+        return jsonResponse({ error: message }, status)
       }
     }
 

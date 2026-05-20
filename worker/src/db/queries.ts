@@ -2,6 +2,8 @@
 
 import type {
   AgentSessionRow,
+  ApprovalDecisionAuditRow,
+  ApprovalDecisionStateRow,
   AuthCodeRow,
   CliTokenRow,
   ConnectionRow,
@@ -955,4 +957,222 @@ export async function checkRateLimit(
 
 export async function cleanupRateLimits(db: D1Database, olderThan: number): Promise<void> {
   await db.prepare('DELETE FROM rate_limits WHERE window_start < ?').bind(olderThan).run()
+}
+
+// ─── APPROVAL DECISION STATE + AUDIT ─────────────────────────────────────────
+
+export async function getApprovalDecisionState(
+  db: D1Database,
+  taskId: string,
+): Promise<ApprovalDecisionStateRow | null> {
+  const row = await db
+    .prepare('SELECT * FROM approval_decision_states WHERE task_id = ? LIMIT 1')
+    .bind(taskId)
+    .first<ApprovalDecisionStateRow>()
+  return row ?? null
+}
+
+export async function ensureApprovalDecisionPending(
+  db: D1Database,
+  taskId: string,
+  now: number,
+): Promise<ApprovalDecisionStateRow> {
+  await db
+    .prepare(`
+      INSERT INTO approval_decision_states (
+        task_id,
+        state,
+        canonical_action,
+        upstream_action,
+        decision_id,
+        actor_user_id,
+        actor_email,
+        decision_reason,
+        decision_source,
+        idempotency_key,
+        created_at,
+        updated_at,
+        decided_at
+      ) VALUES (?, 'pending', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL)
+      ON CONFLICT(task_id) DO NOTHING
+    `)
+    .bind(taskId, now, now)
+    .run()
+
+  const row = await getApprovalDecisionState(db, taskId)
+  if (!row) throw new Error('Failed to initialise approval decision state')
+  return row
+}
+
+export async function recordApprovalDecisionState(
+  db: D1Database,
+  row: ApprovalDecisionStateRow,
+): Promise<void> {
+  await db
+    .prepare(`
+      INSERT INTO approval_decision_states (
+        task_id,
+        state,
+        canonical_action,
+        upstream_action,
+        decision_id,
+        actor_user_id,
+        actor_email,
+        decision_reason,
+        decision_source,
+        idempotency_key,
+        created_at,
+        updated_at,
+        decided_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(task_id) DO UPDATE SET
+        state = CASE
+          WHEN approval_decision_states.state = 'pending'
+            OR approval_decision_states.decision_id = excluded.decision_id
+          THEN excluded.state
+          ELSE approval_decision_states.state
+        END,
+        canonical_action = CASE
+          WHEN approval_decision_states.state = 'pending'
+            OR approval_decision_states.decision_id = excluded.decision_id
+          THEN excluded.canonical_action
+          ELSE approval_decision_states.canonical_action
+        END,
+        upstream_action = CASE
+          WHEN approval_decision_states.state = 'pending'
+            OR approval_decision_states.decision_id = excluded.decision_id
+          THEN excluded.upstream_action
+          ELSE approval_decision_states.upstream_action
+        END,
+        decision_id = CASE
+          WHEN approval_decision_states.state = 'pending'
+            OR approval_decision_states.decision_id = excluded.decision_id
+          THEN excluded.decision_id
+          ELSE approval_decision_states.decision_id
+        END,
+        actor_user_id = CASE
+          WHEN approval_decision_states.state = 'pending'
+            OR approval_decision_states.decision_id = excluded.decision_id
+          THEN excluded.actor_user_id
+          ELSE approval_decision_states.actor_user_id
+        END,
+        actor_email = CASE
+          WHEN approval_decision_states.state = 'pending'
+            OR approval_decision_states.decision_id = excluded.decision_id
+          THEN excluded.actor_email
+          ELSE approval_decision_states.actor_email
+        END,
+        decision_reason = CASE
+          WHEN approval_decision_states.state = 'pending'
+            OR approval_decision_states.decision_id = excluded.decision_id
+          THEN excluded.decision_reason
+          ELSE approval_decision_states.decision_reason
+        END,
+        decision_source = CASE
+          WHEN approval_decision_states.state = 'pending'
+            OR approval_decision_states.decision_id = excluded.decision_id
+          THEN excluded.decision_source
+          ELSE approval_decision_states.decision_source
+        END,
+        idempotency_key = CASE
+          WHEN approval_decision_states.state = 'pending'
+            OR approval_decision_states.decision_id = excluded.decision_id
+          THEN excluded.idempotency_key
+          ELSE approval_decision_states.idempotency_key
+        END,
+        updated_at = CASE
+          WHEN approval_decision_states.state = 'pending'
+            OR approval_decision_states.decision_id = excluded.decision_id
+          THEN excluded.updated_at
+          ELSE approval_decision_states.updated_at
+        END,
+        decided_at = CASE
+          WHEN approval_decision_states.state = 'pending'
+            OR approval_decision_states.decision_id = excluded.decision_id
+          THEN excluded.decided_at
+          ELSE approval_decision_states.decided_at
+        END
+    `)
+    .bind(
+      row.task_id,
+      row.state,
+      row.canonical_action,
+      row.upstream_action,
+      row.decision_id,
+      row.actor_user_id,
+      row.actor_email,
+      row.decision_reason,
+      row.decision_source,
+      row.idempotency_key,
+      row.created_at,
+      row.updated_at,
+      row.decided_at,
+    )
+    .run()
+}
+
+export async function getApprovalDecisionByTaskAndIdempotency(
+  db: D1Database,
+  taskId: string,
+  idempotencyKey: string,
+): Promise<ApprovalDecisionAuditRow | null> {
+  const row = await db
+    .prepare('SELECT * FROM approval_decisions WHERE task_id = ? AND idempotency_key = ? LIMIT 1')
+    .bind(taskId, idempotencyKey)
+    .first<ApprovalDecisionAuditRow>()
+  return row ?? null
+}
+
+export async function insertApprovalDecisionAudit(
+  db: D1Database,
+  row: ApprovalDecisionAuditRow,
+): Promise<void> {
+  await db
+    .prepare(`
+      INSERT INTO approval_decisions (
+        decision_id,
+        task_id,
+        action,
+        actor_user_id,
+        actor_email,
+        decision_reason,
+        decision_source,
+        idempotency_key,
+        upstream_result_json,
+        created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(task_id, idempotency_key) DO NOTHING
+    `)
+    .bind(
+      row.decision_id,
+      row.task_id,
+      row.action,
+      row.actor_user_id,
+      row.actor_email,
+      row.decision_reason,
+      row.decision_source,
+      row.idempotency_key,
+      row.upstream_result_json,
+      row.created_at,
+    )
+    .run()
+}
+
+export async function listApprovalDecisionsForTask(
+  db: D1Database,
+  taskId: string,
+  limit = 50,
+): Promise<ApprovalDecisionAuditRow[]> {
+  const result = await db
+    .prepare(`
+      SELECT *
+      FROM approval_decisions
+      WHERE task_id = ?
+      ORDER BY created_at DESC
+      LIMIT ?
+    `)
+    .bind(taskId, Math.max(1, Math.min(limit, 200)))
+    .all<ApprovalDecisionAuditRow>()
+
+  return result.results
 }
