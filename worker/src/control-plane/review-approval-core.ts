@@ -20,6 +20,7 @@ export interface ReviewPacket {
   verification: string[]
   residual_risks: string[]
   metadata: Record<string, unknown> | null
+  needs_ceo_input?: boolean
 }
 
 export interface ReviewApprovalBackendClient {
@@ -115,6 +116,7 @@ export function buildReviewPacket(detail: ReviewTaskDetail): ReviewPacket {
     verification,
     residual_risks: residualRisks,
     metadata: detail.metadata ?? null,
+    needs_ceo_input: detail.needs_ceo_input ?? false,
   }
 }
 
@@ -157,6 +159,12 @@ export function formatReviewPacket(packet: ReviewPacket): string {
     if (packet.residual_risks.length > 8) {
       lines.push(`- (+${packet.residual_risks.length - 8} more)`)
     }
+  }
+
+  // CEO action items — surfaced prominently per AC #1
+  if (packet.needs_ceo_input === true) {
+    lines.push('')
+    lines.push('⚠️ CEO ACTION REQUIRED — awaiting your input before this can proceed.')
   }
 
   return lines.join('\n')

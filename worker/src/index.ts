@@ -170,6 +170,10 @@ const reviewDecisionSchema = z.object({
   action: z.enum(['approve', 'reject', 'change-request']),
   reason: z.string().trim().max(2000).optional(),
   idempotency_key: z.string().trim().min(8).max(200).optional(),
+  actor_user_id: z.string().trim().min(4).max(200).optional(),
+  actor_email: z.string().trim().email().max(320).optional(),
+  source: z.enum(['dashboard', 'telegram']).optional(),
+  audit_context: z.record(z.unknown()).optional(),
 })
 
 const reviewTelegramDispatchSchema = z.object({
@@ -271,6 +275,52 @@ async function requireApprovalActor(request: Request, env: Env): Promise<Session
   }
 
   return user
+}
+
+interface ReviewDecisionActor {
+  user_id: string
+  email: string
+}
+
+type ReviewDecisionRequestBody = z.infer<typeof reviewDecisionSchema>
+
+async function requireReviewDecisionActor(
+  request: Request,
+  env: Env,
+  body: ReviewDecisionRequestBody,
+): Promise<ReviewDecisionActor> {
+  // This Worker route is the dashboard decision route. Telegram decisions arrive via
+  // signed callback data, so never let request bodies spoof Telegram audit provenance.
+  if (body.source && body.source !== 'dashboard') {
+    throw new HttpError(400, 'Review decision source must be dashboard')
+  }
+
+  if (!hasControlPlaneToken(request, env)) {
+    return requireApprovalActor(request, env)
+  }
+
+  const actorEmail = body.actor_email ? normaliseEmail(body.actor_email) : ''
+  const actorUserId = body.actor_user_id?.trim() ?? ''
+  if (!actorEmail || !isValidEmail(actorEmail)) {
+    throw new HttpError(400, 'Trusted review decision proxy must provide a valid actor_email')
+  }
+  if (!actorUserId) {
+    throw new HttpError(400, 'Trusted review decision proxy must provide actor_user_id')
+  }
+
+  const allowlist = parseAllowedApproverEmails(env.APPROVAL_ALLOWED_EMAILS)
+  if (allowlist.size === 0) {
+    if (env.ENVIRONMENT === 'production') {
+      throw new HttpError(503, 'Approval allowlist is not configured for production')
+    }
+    return { user_id: actorUserId, email: actorEmail }
+  }
+
+  if (!allowlist.has(actorEmail)) {
+    throw new HttpError(403, 'User is not allowed to approve or reject review tasks')
+  }
+
+  return { user_id: actorUserId, email: actorEmail }
 }
 
 async function requireCliUser(
@@ -790,10 +840,10 @@ export default {
         await telegramClient.answerCallbackQuery({
           callback_query_id: callbackQuery.id,
           text: decision.idempotent_replay
-            ? 'Decision already recorded.'
+            ? 'Already recorded — no change made.'
             : decision.action === 'approve'
-              ? 'Approved and unblocked.'
-              : 'Rejected and kept blocked.',
+              ? 'Approved and unblocked. Great work, moving forward!'
+              : 'Rejected. Task stays blocked — changes needed before re-review.',
         })
 
         return jsonResponse({
@@ -910,9 +960,9 @@ export default {
     // POST /api/review/tasks/:task_id/decision — approve/reject/change-request via shared approval backend
     if (reviewTaskDecisionActionMatch && request.method === 'POST') {
       try {
-        const actor = await requireApprovalActor(request, env)
         const taskId = decodeURIComponent(reviewTaskDecisionActionMatch[1] ?? '')
         const body = reviewDecisionSchema.parse(await request.json())
+        const actor = await requireReviewDecisionActor(request, env, body)
         const reason = body.reason?.trim() || null
         const idempotencyKey =
           body.idempotency_key ||
@@ -931,6 +981,7 @@ export default {
             actor_email: actor.email,
             source: 'dashboard',
             idempotency_key: idempotencyKey,
+            audit_context: body.audit_context,
           },
         )
 

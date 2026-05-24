@@ -48,13 +48,19 @@ Read routes (authenticated session required):
   - Task details include the same normalized `workspace`, `review_required`, and `needs_ceo_input` fields for dashboard/Telegram consumers.
 - `GET /api/review/tasks/:task_id/decisions`
 
-Dashboard decision route (authenticated + approver allowlist gate):
+Dashboard decision route (authenticated + approver allowlist gate, or trusted factory proxy token + explicit actor fields):
 
 - `POST /api/review/tasks/:task_id/decision`
-  - Body:
+  - Session dashboard body:
     - `action`: `approve` | `reject` | `change-request`
     - `reason` (required for `reject` and `change-request`)
     - `idempotency_key` (optional; generated if omitted)
+  - Trusted `factory.jmjpickard.com` proxy body, accepted only with `X-Control-Plane-Token` / bearer `CONTROL_PLANE_API_TOKEN`:
+    - `action`, `reason`, and `idempotency_key` as above
+    - `actor_user_id` (required)
+    - `actor_email` (required; checked against `APPROVAL_ALLOWED_EMAILS`)
+    - `source`: `dashboard`
+    - `audit_context` (optional; e.g. `{ "surface": "factory.jmjpickard.com" }`)
   - Response includes both:
     - `action` (canonical action, may be `change-request`)
     - `upstream_action` (current backend contract: `approve` | `reject`)
